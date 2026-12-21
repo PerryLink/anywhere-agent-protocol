@@ -3,7 +3,6 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import * as path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, it } from "node:test";
 
 import type { CallOptions, ContentPart, Snapshot } from "@anywhere-labs/aap";
@@ -707,41 +706,14 @@ describe("AgyAgentAdapter — hydration", () => {
 });
 
 describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
-  /** A summaries DB with one row per conversation, as Antigravity writes it. */
-  const writeSummaries = (geminiDir: string, rows: Array<{ id: string; step: number; preview?: string }>): void => {
-    const dir = path.join(geminiDir, "antigravity");
-    mkdirSync(dir, { recursive: true });
-    const db = new DatabaseSync(path.join(dir, "conversation_summaries.db"));
-    db.exec(`
-      CREATE TABLE conversation_summaries (
-        conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
-        step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
-        workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
-        project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
-        parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
-        battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
-        not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
-        last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
-        app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
-      );
-    `);
-    const insert = db.prepare(
-      `INSERT INTO conversation_summaries
-         (conversation_id, preview, step_count, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
-       VALUES (?, ?, ?, '2026-12-01 09:00:00+00:00', '["file:///tmp"]', '2026-12-01 09:00:00+00:00', 'antigravity')`,
-    );
-    for (const row of rows) insert.run(row.id, row.preview ?? "", row.step);
-    db.close();
-  };
-
   it("skips a placeholder row and names an untitled conversation from its preview", async () => {
-    const { adapter, geminiDir } = await setup();
+    const { adapter, geminiDir, fake } = await setup();
     const placeholder = "11111111-2222-3333-4444-555555555555";
     const untitled = "66666666-7777-8888-9999-000000000000";
-    writeSummaries(geminiDir, [
-      { id: placeholder, step: 0 },
-      { id: untitled, step: 12, preview: "看看 code 里有什么" },
-    ]);
+    fake.primary().sessionListEntries = [
+      { sessionId: placeholder, stepCount: 0 },
+      { sessionId: untitled, stepCount: 12, summary: "看看 code 里有什么" },
+    ];
     // The untitled conversation ran, so its transcript is on disk.
     const logs = path.join(geminiDir, "brain", untitled, ".system_generated", "logs");
     mkdirSync(logs, { recursive: true });
@@ -759,18 +731,15 @@ describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
   it("keeps the title a later listing found instead of falling back to the preview", async () => {
     const { adapter, fake, geminiDir } = await setup();
     const id = "77777777-8888-9999-aaaa-bbbbbbbbbbbb";
-    writeSummaries(geminiDir, [{ id, step: 3, preview: "Reply with the single word OK." }]);
     const logs = path.join(geminiDir, "brain", id, ".system_generated", "logs");
     mkdirSync(logs, { recursive: true });
     writeFileSync(path.join(logs, "transcript.jsonl"), "");
 
-    // The server names the conversation; the summaries DB alone only has the first message.
     fake.primary().sessionListEntries = [{ sessionId: id, title: "AA smoke antigravity" }];
     const first = await adapter.getSessions({}, ctx);
     assert.equal(first.sessions.find((item) => item.id === id)?.title, "AA smoke antigravity");
 
-    // A refresh that sees only the summaries DB must not flip the sidebar back to the preview.
-    fake.primary().sessionListEntries = [];
+    fake.primary().sessionListEntries = [{ sessionId: id, summary: "Reply with the single word OK." }];
     const second = await adapter.getSessions({}, ctx);
     assert.equal(second.sessions.find((item) => item.id === id)?.title, "AA smoke antigravity");
   });
@@ -778,7 +747,6 @@ describe("AgyAgentAdapter — untitled conversations and placeholders", () => {
   it("skips a session whose conversation file has no replayable history", async () => {
     const { adapter, geminiDir } = await setup();
     const id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-    writeSummaries(geminiDir, [{ id, step: 0 }]);
     const convDir = path.join(geminiDir, "antigravity", "conversations");
     mkdirSync(convDir, { recursive: true });
     writeFileSync(path.join(convDir, `${id}.db`), "");
@@ -799,34 +767,6 @@ describe("AgyAgentAdapter — conversations with no summary time", () => {
     const appDir = path.join(geminiDir, "antigravity-cli");
     const convDir = path.join(appDir, "conversations");
     mkdirSync(convDir, { recursive: true });
-
-    // A session created but never used: the summary row exists, but every time column is the Go zero value.
-    const createSummariesDb = (dir: string): void => {
-      mkdirSync(path.join(geminiDir, dir), { recursive: true });
-      const db = new DatabaseSync(path.join(geminiDir, dir, "conversation_summaries.db"));
-      db.exec(`
-        CREATE TABLE conversation_summaries (
-          conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
-          step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
-          workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
-          project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
-          parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
-          battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
-          not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
-          last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
-          app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
-        );
-      `);
-      db.prepare(
-        `INSERT INTO conversation_summaries
-           (conversation_id, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
-         VALUES (?, '0001-01-01 00:00:00+00:00', '["file:///tmp"]', '0001-01-01 00:00:00+00:00', ?)`,
-      ).run(sessionId, dir);
-      db.close();
-    };
-    createSummariesDb("antigravity-cli");
-    // Antigravity copies summary rows into the other app data dir, but not the conversation file itself.
-    createSummariesDb("antigravity");
 
     const dbFile = path.join(convDir, `${sessionId}.db`);
     writeFileSync(dbFile, "");
@@ -1631,46 +1571,6 @@ describe("AgyAgentAdapter — Local Permissions presets & settings.json sync", (
 });
 
 describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn placement", () => {
-  const createSummariesDb = (
-    geminiDir: string,
-    dir: string,
-    rows: Array<{ id: string; appDataDir: string; title?: string; updatedAt: string; stepCount?: number }>,
-    parents: Array<{ childId: string; parentId: string }> = [],
-  ): void => {
-    mkdirSync(path.join(geminiDir, dir), { recursive: true });
-    const db = new DatabaseSync(path.join(geminiDir, dir, "conversation_summaries.db"));
-    db.exec(`
-      CREATE TABLE conversation_summaries (
-        conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '',
-        step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL,
-        workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '',
-        project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '',
-        parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0,
-        battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '',
-        not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false,
-        last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1,
-        app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT ''
-      );
-      CREATE TABLE conversation_parents (
-        conversation_id text PRIMARY KEY,
-        parent_id text NOT NULL
-      );
-    `);
-    const insertSummary = db.prepare(
-      `INSERT INTO conversation_summaries
-         (conversation_id, title, step_count, last_modified_time, workspace_uris, last_user_input_time, app_data_dir)
-       VALUES (?, ?, ?, ?, '["file:///tmp"]', ?, ?)`,
-    );
-    for (const r of rows) {
-      insertSummary.run(r.id, r.title ?? "", r.stepCount ?? 5, r.updatedAt, r.updatedAt, r.appDataDir);
-    }
-    const insertParent = db.prepare(`INSERT INTO conversation_parents (conversation_id, parent_id) VALUES (?, ?)`);
-    for (const p of parents) {
-      insertParent.run(p.childId, p.parentId);
-    }
-    db.close();
-  };
-
   it("trusts the real conversation file directory over cross-dir synced summary copies and avoids wrong-worker session/load", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "agy-sync-dir-"));
     const geminiDir = path.join(root, "gemini");
@@ -1684,17 +1584,6 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
     writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${cliSessionId}.db`), "cli-db");
     writeFileSync(path.join(geminiDir, "antigravity", "conversations", `${appSessionId}.db`), "app-db");
 
-    // Antigravity Desktop syncs CLI summaries into `antigravity/conversation_summaries.db` while
-    // stamping `app_data_dir = "antigravity"`, blanking `title`, and writing a newer sync timestamp.
-    createSummariesDb(geminiDir, "antigravity-cli", [
-      { id: cliSessionId, appDataDir: "antigravity-cli", title: "CLI Chat Title", updatedAt: "2026-12-09 09:16:20+00:00" },
-      { id: appSessionId, appDataDir: "antigravity", title: "Desktop Chat", updatedAt: "2026-12-09 08:31:11+00:00" },
-    ]);
-    createSummariesDb(geminiDir, "antigravity", [
-      { id: cliSessionId, appDataDir: "antigravity", title: "", updatedAt: "2026-12-09 09:16:37+00:00" },
-      { id: appSessionId, appDataDir: "antigravity", title: "Desktop Chat", updatedAt: "2026-12-09 08:31:18+00:00" },
-    ]);
-
     const fake = new FakeAgy();
     const adapter = await AgyAgentAdapter.connect({
       geminiDir,
@@ -1707,6 +1596,8 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
       const cliPeer = fake.peerFor("antigravity-cli");
       const appPeer = fake.peerFor("antigravity");
 
+      cliPeer.sessionListEntries = [{ sessionId: cliSessionId, title: "CLI Chat Title" }];
+      appPeer.sessionListEntries = [{ sessionId: cliSessionId, title: "Stale copy" }, { sessionId: appSessionId, title: "Desktop Chat" }];
       cliPeer.on("session/load", (p) => {
         cliPeer.update(String(p.sessionId), { sessionUpdate: "user_message_chunk", content: { type: "text", text: "hi" } });
         cliPeer.update(String(p.sessionId), { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "hello" } });
@@ -1739,9 +1630,7 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
     const orphanId = "b2650ff0-ee1d-45da-b952-5c3c65770d0a";
     mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
     writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${otherId}.db`), "real-db");
-    createSummariesDb(geminiDir, "antigravity-cli", [
-      { id: orphanId, appDataDir: "antigravity-cli", title: "Orphaned smoke", updatedAt: "2026-12-08 04:00:11+00:00" },
-    ]);
+    fake.primary().sessionListEntries = [{ sessionId: orphanId, title: "Orphaned smoke" }];
     const logDir = path.join(geminiDir, "antigravity-cli", "brain", orphanId, ".system_generated", "logs");
     mkdirSync(logDir, { recursive: true });
     writeFileSync(
@@ -1770,16 +1659,12 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
 
     mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
     writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${sessionId}.db`), "stub");
-    createSummariesDb(
-      geminiDir,
-      "antigravity-cli",
-      [{ id: sessionId, appDataDir: "antigravity-cli", title: "Subagent placement", updatedAt: "2026-12-05 13:52:21+00:00" }],
-      [
-        { childId: childA, parentId: sessionId },
-        { childId: childB, parentId: sessionId },
-        { childId: orphanChild, parentId: sessionId },
-      ],
-    );
+    fake.primary().sessionListEntries = [
+      { sessionId, title: "Subagent placement", updatedAt: ts },
+      ...[childA, childB, orphanChild].map(id => ({ sessionId: id, parentConversationId: sessionId })),
+    ];
+    const listed = await adapter.getSessions({}, ctx);
+    assert.deepEqual(listed.sessions.map(s => s.id), [sessionId]);
 
     const brainDir = path.join(geminiDir, "antigravity-cli", "brain", sessionId);
     mkdirSync(path.join(brainDir, ".system_generated", "logs"), { recursive: true });
@@ -1891,10 +1776,6 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
     const existingCliId = "11111111-1111-4111-8111-111111111111";
     mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
     writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", `${existingCliId}.db`), "cli-db");
-    createSummariesDb(geminiDir, "antigravity-cli", [
-      { id: existingCliId, appDataDir: "antigravity-cli", title: "Existing CLI chat", updatedAt: "2026-12-09 09:00:00+00:00" },
-    ]);
-
     const fake = new FakeAgy();
     const adapter = await AgyAgentAdapter.connect({
       geminiDir,
@@ -1924,6 +1805,7 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
         title: "Desktop chat",
       });
 
+      fake.primary().sessionListEntries = [{ sessionId: existingCliId, title: "Existing CLI chat" }];
       // Existing CLI history remains listed and openable even while new sessions go to Desktop dir.
       const listed = await adapter.getSessions({}, ctx);
       const listedIds = new Set(listed.sessions.map((s) => s.id));
@@ -2054,9 +1936,7 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
     const orphanId = "e2650ff0-ee1d-45da-b952-5c3c65770d99";
     mkdirSync(path.join(geminiDir, "antigravity-cli", "conversations"), { recursive: true });
     writeFileSync(path.join(geminiDir, "antigravity-cli", "conversations", "other-session.db"), "db");
-    createSummariesDb(geminiDir, "antigravity-cli", [
-      { id: orphanId, appDataDir: "antigravity-cli", title: "Transcript steps", updatedAt: "2026-12-09 10:00:00+00:00" },
-    ]);
+    fake.primary().sessionListEntries.push({ sessionId: orphanId, title: "Transcript steps" });
     const logDir = path.join(geminiDir, "antigravity-cli", "brain", orphanId, ".system_generated", "logs");
     mkdirSync(logDir, { recursive: true });
     writeFileSync(
@@ -2097,4 +1977,77 @@ describe("AgyAgentAdapter — fast routing, lazy brain slots & subagent turn pla
       );
     }
   });
+});
+
+describe("Antigravity active-branch history", () => {
+  it("uses the ACP replay for the first snapshot, even with adjacent prompts and an opaque local store", async () => {
+    const { adapter, geminiDir, fake } = await setup();
+    const id = "recent";
+    const dir = path.join(geminiDir, "antigravity-cli", "conversations");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(dir, id + ".db"), "opaque");
+    fake.primary().on("session/load", () => {
+      for (const text of ["one", "two"]) fake.primary().update(id, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+      fake.primary().update(id, { sessionUpdate: "agent_message_chunk", messageId: "step-503", content: { type: "text", text: "answer" } });
+      return {};
+    });
+    const it = adapter.watchSession({ session_id: id }, ctx)[Symbol.asyncIterator]();
+    try {
+      const { snapshot } = (await it.next()).value;
+      assert.equal(snapshot.load.state, "ready");
+      assert.deepEqual(snapshot.turns.map((t: import("@anywhere-labs/aap").Turn) => t.items.map(i => i.type)), [["user"], ["user", "message"]]);
+      assert.equal(fake.primary().requestsOf("session/load").length, 1);
+    } finally { await it.return?.(); }
+  });
+
+  it("never deletes an opaque store when the agent cannot confirm deletion", async () => {
+    const { deleteIdleConversationFiles } = await import("../src/store.js");
+    const { geminiDir } = await setup();
+    const dir = path.join(geminiDir, "antigravity-cli", "conversations");
+    mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, "opaque.db");
+    writeFileSync(file, "opaque");
+    await assert.rejects(deleteIdleConversationFiles(geminiDir, "antigravity-cli", "opaque"), /through Antigravity/);
+    assert.equal(readFileSync(file, "utf8"), "opaque");
+  });
+
+  it("keeps a large last turn intact and makes earlier turns available through the same epoch", async () => {
+    const { adapter, fake, geminiDir } = await setup();
+    const id = "big";
+    mkdirSync(path.join(geminiDir, "antigravity-cli", "brain", id), { recursive: true });
+    const large = "m".repeat(1024 * 1024);
+    fake.primary().on("session/load", () => {
+      for (const text of ["first", "last"]) {
+        fake.primary().update(id, { sessionUpdate: "user_message_chunk", content: { type: "text", text } });
+        fake.primary().update(id, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: text === "first" ? "old" : large } });
+      }
+      return {};
+    });
+    const it = adapter.watchSession({ session_id: id, max_turns: 12 }, ctx)[Symbol.asyncIterator]();
+    try {
+      const { snapshot } = (await it.next()).value;
+      assert.equal(snapshot.load.state, "ready");
+      assert.equal(snapshot.has_more, true);
+      assert.equal(snapshot.turns.length, 1);
+      assert.equal(snapshot.turns[0].items[1].parts[0].text.length, large.length);
+      const page = await adapter.getTimeline({ session_id: id, epoch: snapshot.epoch, max_turns: 12, before_turn_seq: snapshot.turns[0].seq }, ctx);
+      assert.equal(page.turns.length, 1);
+      assert.equal(page.has_more, false);
+    } finally { await it.return?.(); }
+  });
+});
+
+it("offline transcript replay preserves image-only prompts, failed commands and exit codes", async () => {
+  const { parseTranscriptJsonl } = await import("../src/store.js");
+  const { pathToFileURL } = await import("node:url");
+  const file = path.join(os.tmpdir(), "test image.png");
+  const { turns } = parseTranscriptJsonl([
+    { step_index: 0, type: "USER_INPUT", media: [{ mime_type: "image/png", uri: pathToFileURL(file).href }] },
+    { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "false" } }] },
+    { step_index: 2, type: "GENERIC", status: "ERROR", exit_code: 1, error: "failed", content: "out" },
+  ].map(row => JSON.stringify(row)).join("\n"));
+  const [user, command] = turns[0]!.items;
+  assert.ok(user?.type === "user" && user.parts[0]?.type === "attachment" && user.parts[0].path === file);
+  assert.ok(command?.type === "tool" && command.status === "failed");
+  assert.deepEqual(command.output, { output: "out", exit_code: 1, error: "failed" });
 });

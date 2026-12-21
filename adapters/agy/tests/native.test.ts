@@ -1513,7 +1513,7 @@ test("native generic tool steps format stepRenderInfo cleanly and large replays 
     const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: { description: "Edit file" } };
     first.edits = true;
     first.steps = [];
-    // Build 7 user turns, each with 3 codeAction edits (21 edits total > SYNC_DIFF_LIMIT=16, 6 revert boundaries > 4).
+    // Build 7 user turns, each with 3 codeAction edits (7 cumulative diffs > SYNC_DIFF_LIMIT=4, 6 revert boundaries > 4).
     for (let t = 0; t < 7; t++) {
       first.steps.push(prompt, edit, edit, edit, response);
     }
@@ -1535,4 +1535,334 @@ test("native generic tool steps format stepRenderInfo cleanly and large replays 
     assert.equal(backfilled.turns[0]?.checkpoint?.files_restorable, true);
     assert.ok(backfilled.turns[0]?.items.some((it) => it.type === "tool" && (it.diffs?.length ?? 0) > 0));
   });
+});
+
+test("PROD_UI replay projects visible errors, question results, absolute media and edit locations without hidden housekeeping", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const file = join(process.cwd(), "photo.png");
+    const step = (type: string, payload: Payload) => ({ type: "CORTEX_STEP_TYPE_" + type, status: done, ...payload });
+    first.steps = [
+      step("USER_INPUT", { userInput: { media: [{ mimeType: "image/png", uri: file, displayName: "photo" }] } }),
+      step("GENERIC", { metadata: { toolCall: { name: "update_focus", id: "hidden" } },
+        generic: { result: { stepRenderInfo: { hidden: true, title: "internal", markdown: "private" } } } }),
+      step("SYSTEM_MESSAGE", { systemMessage: { eventType: "fork_notice", renderInfo: { title: "Forked", markdown: "from source" } } }),
+      step("SYSTEM_MESSAGE", { systemMessage: { message: "not for display", renderInfo: { hidden: true } } }),
+      step("ERROR_MESSAGE", { errorMessage: { shouldShowUser: true, error: { shortError: "Busy", userErrorMessage: "Try later" } } }),
+      step("ASK_QUESTION", { askQuestion: { questions: [{ question: "Pick one", options: [{ id: "x", text: "Green" }], selectedOptionIds: ["x"] }] } }),
+      step("CODE_ACTION", { codeAction: { actionSpec: { createFile: { path: file } }, actionResult: { edit: { absoluteUri: pathToFileURL(file).href, createFile: true } } } }),
+      step("RUN_COMMAND", { runCommand: { commandLine: "pwd", combinedOutput: { full: "unique result" }, exitCode: 0 } }),
+      response,
+    ];
+    await adapter.runSessionAction({ session_id: "first", action_id: "reload" }, {});
+    const snap = await until(adapter, "idle");
+    const items = snap.turns[0]!.items;
+    assert.deepEqual(items.map(it => it.type), ["user", "notice", "notice", "tool", "tool", "tool", "message"]);
+    assert.ok(items[0]?.type === "user" && items[0].parts[0]?.type === "attachment" && items[0].parts[0].path === file);
+    assert.ok(items[1]?.type === "notice" && items[1].title === "Forked");
+    assert.ok(items[2]?.type === "notice" && items[2].kind === "error" && items[2].detail === "Try later");
+    assert.ok(items[3]?.type === "tool" && items[3].title === "Pick one" && JSON.stringify(items[3].output).includes("Green"));
+    assert.ok(items[4]?.type === "tool" && items[4].kind === "write" && items[4].locations?.[0]?.path === file);
+    assert.equal(JSON.stringify(items[5]).split("unique result").length, 2);
+    assert.doesNotMatch(JSON.stringify(items), /private|not for display/);
+  });
+});
+
+test("completed history requests one cumulative diff per edited turn, even for a very long turn", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const edit = { type: "CORTEX_STEP_TYPE_CODE_ACTION", status: done, codeAction: {} };
+    first.steps = [prompt, ...Array(42).fill(edit), response, prompt, edit, response];
+    await adapter.runSessionAction({ session_id: "first", action_id: "reload" }, {});
+    const snap = await until(adapter, "idle");
+    assert.equal(first.calls.filter(m => m === "GetTurnDiff").length, 2);
+    assert.deepEqual(snap.turns.map(t => t.items.filter(it => it.type === "tool" && it.diffs?.length).length), [1, 1]);
+  });
+});
+
+test("native scrollback reads a bounded earlier page without changing the live tail or opening historical approvals", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const total = 5000;
+    const start = total - 1500;
+    const steps: Payload[] = Array.from({ length: total }, (_, i) => i % 2 ? response : prompt);
+    steps[start - 1] = { type: "CORTEX_STEP_TYPE_RUN_COMMAND", status: "CORTEX_STEP_STATUS_WAITING",
+      runCommand: { commandLine: "pwd" }, requestedInteraction: { permission: { actionDescription: "Run" } } };
+    const call = first.call.bind(first);
+    first.call = async (method, body, signal?: AbortSignal) => {
+      if (method === "GetConversationMetadata") return { ...(await call(method, body)), numSteps: total };
+      if (method === "GetCascadeTrajectorySteps") return { steps: steps.slice(body?.stepOffset) };
+      return call(method, body);
+    };
+    const requests: Payload[] = [];
+    let mode = "ok";
+    const server: Backend = first;
+    server.stream = async function* (method, body) {
+      assert.equal(method, "StreamAgentStateUpdates");
+      const bounds = body.initialStepsPageBounds;
+      requests.push(bounds);
+      const data = steps.slice(bounds.startIndex, bounds.endIndexExclusive);
+      if (mode === "lost") return;
+      yield { update: {
+        conversationId: "first", trajectoryId: mode === "wrong" ? "other" : first.track,
+        mainTrajectoryUpdate: { stepsUpdate: {
+          totalLength: total, indices: data.map((_, i) => bounds.startIndex + i + (mode === "shifted" ? 1 : 0)), steps: data,
+        } },
+      } };
+    };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const snapshot = await adapter.getSnapshot({ ...sid, max_turns: 1000 }, {});
+    assert.equal(snapshot.turns[0]?.seq, start + 1);
+    assert.equal(snapshot.turns.length, 750);
+    assert.ok(snapshot.has_more);
+    const read = (before = start + 1, epoch = snapshot.epoch) =>
+      adapter.getTimeline({ ...sid, epoch, before_turn_seq: before, max_turns: 2 }, {});
+    const page = await read();
+    assert.deepEqual(requests, [{ startIndex: start - 768, endIndexExclusive: start }]);
+    assert.deepEqual(page.turns.map(t => t.seq), [start - 3, start - 1]);
+    assert.deepEqual((await read(page.turns[0]!.seq)).turns.map(t => t.seq), [start - 7, start - 5]);
+    assert.equal(page.turns[1]?.items[1]?.type, "tool");
+    assert.equal((await read(5)).has_more, false);
+    assert.deepEqual((await read(5)).turns.map(t => t.seq), [1, 3]);
+    await assert.rejects(read(start + 1, "old"), (e: { code?: string }) => e.code === "epoch_mismatch");
+    for (mode of ["shifted", "wrong", "lost"]) await assert.rejects(read(), /history changed/);
+    const after = await adapter.getSnapshot({ ...sid, max_turns: 1000 }, {});
+    assert.equal(after.turns.length, snapshot.turns.length);
+    assert.equal(after.epoch, snapshot.epoch);
+    assert.equal(after.interactions.length, 0);
+    assert.equal(first.calls.includes("HandleCascadeUserInteraction"), false);
+  });
+});
+
+test("Connect frame decoder accepts fragmented headers and large bodies, and rejects early EOF", async () => {
+  const payload = { text: "消息".repeat(65536) };
+  const data = frame(payload);
+  const end = frame({});
+  end[0] = 2;
+  async function* fragments() {
+    for (let i = 0; i < 5; ++i) yield data.subarray(i, i + 1);
+    for (let i = 5; i < data.length; i += 257) yield data.subarray(i, i + 257);
+    yield end;
+  }
+  const result = [];
+  for await (const item of decode(fragments())) result.push(item);
+  assert.deepEqual(result, [payload]);
+  await assert.rejects(decode((async function* () { yield data.subarray(0, 12); })()).next(), /interrupted/);
+});
+
+test("a long last turn expands the same desktop subscription, then pages backwards without replaying a cleared prompt", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const sid = { session_id: "first" };
+    const backend: Backend = first;
+    Object.assign(first, { supportsPageUpdate: true });
+    const steps = [prompt, response, { ...prompt, userInput: {}, status: "CORTEX_STEP_STATUS_CLEARED" },
+      prompt, ...Array(79).fill(response)] as Payload[];
+    const requests: Payload[] = [];
+    const moves: number[] = [];
+    const waiting: Payload[] = [];
+    let wake: (() => void) | undefined;
+    let closed = 0;
+    const frame = (start: number, end: number, initial = false) => ({ update: {
+      conversationId: "first", trajectoryId: first.track, fullyIdle: true, status: "CASCADE_RUN_STATUS_IDLE",
+      ...(initial ? { turnsUpdate: { turns: [{}, { startStepIndex: 2 }, { startStepIndex: 3 }] } } : {}),
+      mainTrajectoryUpdate: { stepsUpdate: { totalLength: steps.length,
+        pageBounds: { startIndex: initial ? -50 : start }, steps: steps.slice(start, end),
+        indices: steps.slice(start, end).map((_, idx) => start + idx) } },
+    } });
+    let from = steps.length - 50;
+    backend.stream = async function* (method, body, signal) {
+      assert.equal(method, "StreamAgentStateUpdates");
+      requests.push(body);
+      try {
+        yield frame(from, steps.length, true);
+        while (!signal.aborted) {
+          if (!waiting.length) await new Promise<void>(resolve => {
+            wake = resolve;
+            signal.addEventListener("abort", resolve.bind(undefined, undefined), { once: true });
+          });
+          if (!signal.aborted) yield waiting.shift()!;
+        }
+      } finally { closed++; }
+    };
+    const call = first.call.bind(first);
+    first.call = async (method, body = {}) => {
+      if (method === "GetConversationMetadata") return { ...await call(method, body), numSteps: steps.length };
+      if (method === "RequestAgentStatePageUpdate") {
+        assert.equal(body.conversationId, "first");
+        assert.equal(body.subscriberId, requests[0]?.subscriberId);
+        const next = body.stepPageBounds.startIndex;
+        moves.push(next);
+        waiting.push(frame(next, from));
+        from = next;
+        wake?.();
+        return {};
+      }
+      return call(method, body);
+    };
+    first.calls.length = 0;
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    const it = adapter.watchSession(sid, {})[Symbol.asyncIterator]();
+    try {
+      const { snapshot } = (await it.next()).value;
+      assert.equal(snapshot.load.state, "ready");
+      assert.deepEqual(requests[0]?.initialStepsPageBounds, { startIndex: -50 });
+      assert.deepEqual(requests[0]?.initialGeneratorMetadatasPageBounds, { startIndex: -1 });
+      assert.deepEqual(requests[0]?.initialExecutorMetadatasPageBounds, { startIndex: 0, endIndexExclusive: 0 });
+      assert.equal(snapshot.turns.length, 1);
+      assert.equal(snapshot.turns[0].seq, 4);
+      assert.equal(snapshot.turns[0].items[0].stable_id, "trajectory:3");
+      const page = await adapter.getTimeline({ ...sid, max_turns: 1, before_turn_seq: 4, epoch: snapshot.epoch }, {});
+      assert.deepEqual(page.turns.map(t => t.seq), [1]);
+      assert.equal(page.has_more, false);
+      assert.equal(requests.length, 1);
+      assert.deepEqual(moves, [3, 2, 0]);
+      assert.equal(first.calls.includes("GetCascadeTrajectory"), false);
+      assert.equal(first.calls.includes("GetCascadeTrajectorySteps"), false);
+      assert.equal((await adapter.getSnapshot(sid, {})).turns.length, 1);
+    } finally { await it.return?.(); }
+    await wait(5);
+    assert.equal(closed, 1);
+  });
+});
+
+test("an older Sidecar uses an exact independent page and rejects a mismatching trajectory", async () => {
+  const { StepWindow } = await import("../src/native/window.js");
+  const backend: Backend = Object.assign(new FakeBackend("desktop"), { supportsPageUpdate: false });
+  const requests: Payload[] = [];
+  let wrong = false;
+  backend.stream = async function* (_, body, signal) {
+    const bounds = body.initialStepsPageBounds;
+    requests.push(bounds);
+    const start = Math.max(0, bounds.startIndex < 0 ? 60 + bounds.startIndex : bounds.startIndex);
+    const items = Array.from({ length: (bounds.endIndexExclusive ?? 60) - start }, (_, i) => i % 2 ? response : prompt);
+    yield { update: { conversationId: "id", trajectoryId: wrong ? "stale" : "track", fullyIdle: true,
+      mainTrajectoryUpdate: { stepsUpdate: { totalLength: 60, indices: items.map((_, i) => i + start), steps: items } } } };
+    if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+  };
+  const reader = new StepWindow(backend, "id", "track");
+  try {
+    const view = await reader.open("project");
+    assert.equal(view.startIndex, 10);
+    assert.equal((await reader.read(6, 10)).length, 4);
+    assert.deepEqual(requests[1], { startIndex: 6, endIndexExclusive: 10 });
+    wrong = true;
+    await assert.rejects(reader.read(4, 6), /history changed/);
+  } finally { reader.close(); }
+});
+
+test("a missing PROD_UI checklist uses only the matching completed step and never projects private tool metadata", async () => {
+  await exercise(async ({ adapter, first }) => {
+    const toolCall = { name: "update_steps", id: "check" };
+    const tool = { type: "CORTEX_STEP_TYPE_GENERIC", status: done, metadata: { toolCall },
+      generic: { result: { stepRenderInfo: { hidden: true } } } };
+    first.steps = [prompt, tool, response];
+    const requests: Payload[] = [];
+    let foreign = false;
+    const server: Backend = first;
+    server.stream = async function* (_, req) {
+      requests.push(req);
+      const full = { ...tool, metadata: { toolCall: { ...toolCall, id: foreign ? "different" : toolCall.id,
+        argumentsJson: JSON.stringify({ steps: [{ title: "Review", status: "done" }] }), thinkingSignature: "private" } } };
+      yield { update: { conversationId: "first", trajectoryId: first.track,
+        mainTrajectoryUpdate: { stepsUpdate: { totalLength: 3, indices: [1], steps: [full] } } } };
+    };
+    const sid = { session_id: "first" };
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    assert.deepEqual(requests[0]?.initialStepsPageBounds, { startIndex: 1, endIndexExclusive: 2 });
+    assert.equal(requests[0]?.trajectoryVerbosity, "CLIENT_TRAJECTORY_VERBOSITY_FULL");
+    const snapshot = await adapter.getSnapshot(sid, {});
+    assert.ok(snapshot.slots.some(s => s.id === "todos"));
+    assert.doesNotMatch(JSON.stringify(snapshot), /private/);
+    assert.deepEqual(snapshot.turns[0]?.items.map(i => i.type), ["user", "message"]);
+    foreign = true;
+    await adapter.runSessionAction({ ...sid, action_id: "reload" }, {});
+    assert.ok(!(await adapter.getSnapshot(sid, {})).slots.some(s => s.id === "todos"));
+  });
+});
+
+test("deep scrolling slides a separate bounded range, reuses overlap and releases both streams", async () => {
+  const { StepWindow } = await import("../src/native/window.js");
+  const backend: Backend = Object.assign(new FakeBackend("desktop"), { supportsPageUpdate: true });
+  const ranges: Payload[] = [];
+  const closed: string[] = [];
+  const frame = (start: number, end: number) => ({
+    update: { conversationId: "test", trajectoryId: "track", fullyIdle: true, mainTrajectoryUpdate: {
+      stepsUpdate: { totalLength: 5000,
+        indices: Array.from({ length: end - start }, (_, i) => start + i),
+        steps: Array.from({ length: end - start }, (_, i) => ({ ...prompt, index: start + i })),
+      },
+    } },
+  });
+  let next!: Payload;
+  backend.stream = async function* (_, body, signal) {
+    ranges.push(body);
+    try {
+      const bounds = body.initialStepsPageBounds;
+      if (bounds.startIndex === -50) {
+        yield frame(4950, 5000);
+        if (!signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => resolve(), { once: true }));
+      } else {
+        yield frame(bounds.startIndex, bounds.endIndexExclusive);
+        yield frame(next.startIndex, next.endIndexExclusive);
+      }
+    } finally { closed.push(body.subscriberId); }
+  };
+  backend.call = async (method, body = {}) => {
+    assert.equal(method, "RequestAgentStatePageUpdate");
+    assert.equal(body.subscriberId, ranges[1]?.subscriberId);
+    next = body.stepPageBounds;
+    return {};
+  };
+  const reader = new StepWindow(backend, "test", "track");
+  try {
+    await reader.open("project");
+    await reader.read(1200, 1400);
+    const earlier = await reader.read(1100, 1205);
+    assert.deepEqual(next, { startIndex: 1100, endIndexExclusive: 1200 });
+    assert.deepEqual(earlier.map(s => s.index), Array.from({ length: 105 }, (_, i) => 1100 + i));
+    assert.equal(ranges.length, 2);
+  } finally { reader.close(); }
+  await wait(5);
+  assert.equal(new Set(closed).size, 2);
+});
+
+test("an idle window wakes on an external append without treating older pages as live messages", async () => {
+  const { StepWindow } = await import("../src/native/window.js");
+  const backend: Backend = new FakeBackend("desktop");
+  let append!: () => void;
+  const gate = new Promise<void>(resolve => { append = resolve; });
+  backend.stream = async function* () {
+    const frame = (index: number, status: string) => ({ update: {
+      conversationId: "first", trajectoryId: "track", status,
+      mainTrajectoryUpdate: { stepsUpdate: { totalLength: index + 1, indices: [index], steps: [prompt] } },
+    } });
+    yield frame(0, "CASCADE_RUN_STATUS_IDLE");
+    await gate;
+    yield frame(1, "CASCADE_RUN_STATUS_RUNNING");
+  };
+  const reader = new StepWindow(backend, "first", "track");
+  const initial = await reader.open("p");
+  const observed = reader.observe(AbortSignal.timeout(1000), () => {});
+  append();
+  await observed;
+  assert.ok(reader.closed);
+  assert.ok(initial.idle);
+  assert.equal(initial.steps.length, 1);
+});
+
+test("native list and child routing come from the agent with an empty local profile", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "aap-no-store-"));
+  const server = new FakeBackend("managed");
+  const call = server.call.bind(server);
+  server.call = async (method, body) => method === "GetAllCascadeTrajectories" ? {
+    trajectorySummaries: {
+      parent: { summary: "Parent", stepCount: 2 },
+      child: { summary: "Child", trajectoryMetadata: { rootConversationId: "parent" }, stepCount: 1 },
+      archived: { summary: "Archived", annotations: { archived: true }, stepCount: 3 },
+    },
+  } : call(method, body);
+  const adapter = await AgyAgentAdapter.connect({ geminiDir: directory, primaryAppDataDir: "antigravity",
+    native: { managed: async () => server, desktop: async () => undefined, desktopRunning: async () => false } });
+  t.after(async () => { await adapter.close(); await rm(directory, { recursive: true, force: true }); });
+  const list = await adapter.getSessions({}, {});
+  assert.deepEqual(list.sessions.map(s => [s.id, s.title]), [["parent", "Parent"]]);
+  assert.equal(adapter["subagentParentMap"].get("child"), "parent");
 });

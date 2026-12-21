@@ -4,7 +4,7 @@ export const service = "/exa.language_server_pb.LanguageServerService/";
 export const unary = [
   "FetchAdminControls", "GetAuthStatus", "GetUserStatus", "GetRevertPreview", "RevertToCascadeStep", "GetTurnDiff",
   "GetSlashCommands", "ListProjects", "ReadProjects", "CreateProject", "GetCascadeModelConfigData",
-  "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory", "GetCascadeTrajectorySteps",
+  "RequestAgentStatePageUpdate", "GetAllCascadeTrajectories", "GetConversationMetadata", "GetCascadeTrajectory", "GetCascadeTrajectorySteps",
   "WaitForConversationFullyIdle", "StartCascade", "SendUserCascadeMessage",
   "DeleteAgentMessage", "DeleteCascadeTrajectory", "ForkConversation", "UpdateConversationAnnotations", "HandleCascadeUserInteraction", "CancelCascadeInvocation",
 ] as const;
@@ -17,6 +17,7 @@ export interface Backend {
   readonly supportsQueue?: boolean;
   readonly supportsRevert?: boolean;
   readonly supportsStepPages?: boolean;
+  readonly supportsPageUpdate?: boolean;
   readonly exited?: boolean;
   readonly kind: "managed" | "desktop";
   call(method: Method, body?: Payload, signal?: AbortSignal): Promise<Payload>;
@@ -34,20 +35,38 @@ export function frame(body: Payload): Buffer {
 }
 
 export async function* decode(chunks: AsyncIterable<Buffer>): AsyncGenerator<Payload> {
-  let buffer: Buffer = Buffer.alloc(0);
+  // A trajectory frame can span hundreds of HTTP chunks. Keep the fragments
+  // until it is complete, instead of copying the entire prefix on every read.
+  const header = Buffer.alloc(5);
+  let headerBytes = 0;
+  let size = 0;
+  let received = 0;
+  let parts: Buffer[] = [];
   for await (const chunk of chunks) {
-    buffer = buffer.length ? Buffer.concat([buffer, chunk]) : chunk;
-    while (buffer.length >= 5) {
-      const size = buffer.readUInt32BE(1);
-      if (size > limit || (buffer[0] !== 0 && buffer[0] !== 2)) throw new Error("Invalid Connect frame");
-      if (buffer.length < size + 5) break;
-      const value = JSON.parse(buffer.toString("utf8", 5, size + 5));
-      if (buffer[0] === 2) {
+    let offset = 0;
+    while (offset < chunk.length) {
+      if (headerBytes < 5) {
+        const copied = chunk.copy(header, headerBytes, offset, offset + 5 - headerBytes);
+        headerBytes += copied;
+        offset += copied;
+        if (headerBytes < 5) break;
+        size = header.readUInt32BE(1);
+        if (size > limit || (header[0] !== 0 && header[0] !== 2)) throw new Error("Invalid Connect frame");
+      }
+      const length = Math.min(chunk.length - offset, size - received);
+      if (length) parts.push(chunk.subarray(offset, offset + length));
+      received += length;
+      offset += length;
+      if (received < size) break;
+      const data = parts.length === 1 ? parts[0]! : Buffer.concat(parts, size);
+      const value = JSON.parse(data.toString("utf8"));
+      if (header[0] === 2) {
         if (value.error) throw new Error("Antigravity stream failed");
         return;
       }
+      parts = [];
+      headerBytes = received = 0;
       yield value;
-      buffer = buffer.subarray(size + 5);
     }
   }
   throw new Error("Antigravity stream interrupted");
@@ -92,7 +111,7 @@ export function connect(id: string, address: Address, close: () => Promise<void>
     });
   }
   return {
-    id, kind: ipc ? "desktop" : "managed", close,
+    id, kind: ipc ? "desktop" : "managed", close, supportsPageUpdate: !ipc,
     async call(method, body = {}, signal) {
       const timeout = AbortSignal.timeout(20_000);
       return json(await post(method, Buffer.from(JSON.stringify(body)), false,

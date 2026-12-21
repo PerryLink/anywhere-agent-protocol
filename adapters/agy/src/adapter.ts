@@ -1,3 +1,4 @@
+import { boundWatchSnapshot, type HistoryWindow } from "./native/pages.js";
 import { modeSelection } from "./native/mode.js";
 import { families } from "./native/models.js";
 import { serverPath } from "./native/server.js";
@@ -82,7 +83,6 @@ import {
   DEFAULT_PRIMARY_APP_DATA_DIR,
   DEFAULT_SECONDARY_APP_DATA_DIR,
   agySettingsPath,
-  deleteIdleConversationFiles,
   extractAgyCompactionSummary,
   findConversationFileAppDataDir,
   hasAnyConversationFilesOnDiskSync,
@@ -97,7 +97,6 @@ import {
   readBrainLogSlot,
   readBrainSlotSummaries,
   readBrainSubagentSlot,
-  readChildConversationIdsSync,
   readStoreIndex,
   readTranscriptCheckpointsTail,
   readTranscriptFile,
@@ -403,6 +402,11 @@ interface ManagedSessionState {
   hydrating: Promise<void> | null;
   /** Set while `session/load` replays history so chunks build completed turns with preserved timestamps. */
   replaying: boolean;
+  historyWindow?: HistoryWindow;
+  /** Native diffs and checkpoints can arrive after replay. Index their owning turns. */
+  nativeTools?: Map<ID, ID>;
+  nativeBoundaries?: Map<ID, ID>;
+  lastNativeTurn?: ID;
   hydratingUpdatedAt: string | null;
   running: boolean;
   /** Request keys of in-flight `session/prompt` calls (steering supersedes the earlier prompt on the same turn). */
@@ -652,7 +656,7 @@ export class AgyAgentAdapter implements AapHandler {
   protected hasLocalAppDataDir(appDataDir: string): boolean {
     const base = path.join(this.geminiDir, appDataDir);
     return (
-      existsSync(path.join(base, "conversation_summaries.db")) ||
+      existsSync(path.join(base, "annotations")) ||
       existsSync(path.join(base, "conversations"))
     );
   }
@@ -1036,7 +1040,7 @@ export class AgyAgentAdapter implements AapHandler {
       supportsFork: this.init.agentCapabilities?.sessionCapabilities?.fork != null,
     });
     if (!this.acp && st.supportsRevert && !st.transcriptFallback) {
-      const enoughTurns = st.sessionId && this.engine.hasSession(st.sessionId) && this.engine.getTurns(st.sessionId).length >= 2;
+      const enoughTurns = st.sessionId && this.engine.hasSession(st.sessionId) && (this.engine.getSession(st.sessionId).turn_count ?? 0) >= 2;
       result.rewind = st.running ? cap(true, false, "turn_running")
         : enoughTurns ? cap(true) : cap(true, false, "requires_two_turns");
     }
@@ -1117,6 +1121,10 @@ export class AgyAgentAdapter implements AapHandler {
           existing.appDataDir = meta.appDataDir;
           changed = true;
         }
+      }
+      if (!existing.hydrated && meta.cwd && tryCanonicalizeCwd(meta.cwd) !== existing.cwd) {
+        existing.cwd = tryCanonicalizeCwd(meta.cwd);
+        changed = true;
       }
       if (meta.title && meta.title.trim() && meta.title !== existing.title) {
         existing.title = meta.title;
@@ -1248,52 +1256,18 @@ export class AgyAgentAdapter implements AapHandler {
     const index = this.readIndex();
     const seen = new Set<string>();
 
-    for (const id of index.parentByChild.keys()) this.childIds.add(id);
-    for (const [id, summary] of index.summaries) {
-      if (summary.parentConversationId || summary.nestingDepth > 0) {
-        this.childIds.add(id);
-        continue;
-      }
-      seen.add(id);
-      if (summary.archived) this.archivedIds.add(id);
-      else this.archivedIds.delete(id);
-      if (this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
-      // A summary with no turns, no title and nothing on disk is a placeholder Antigravity never used: it would be
-      // listed as an "Untitled session" that cannot be loaded.
-      if (
-        summary.stepCount === 0 &&
-        !summary.title?.trim() &&
-        !summary.preview?.trim() &&
-        !hasSessionContentSync(this.geminiDir, [summary.appDataDir, ...this.appDataDirs()], id)
-      ) {
-        this.listedIds.delete(id);
-        continue;
-      }
-      // Antigravity often leaves a conversation untitled; its last preview ("看看 code 里有什么") names it better
-      // than "Untitled session" — but only until a later listing finds a real title.
-      const title = this.listTitleFor(id, summary.title, summary.preview);
-      this.listedIds.add(id);
-      this.ensureManagedSession(id, {
-        appDataDir: summary.appDataDir,
-        ...(summary.cwd ? { cwd: summary.cwd } : {}),
-        ...(title ? { title } : {}),
-        ...(summary.updatedAt ? { updatedAt: summary.updatedAt } : {}),
-      });
-    }
-
-    // Merge server-side `session/list` (covers conversations not yet flushed into SQLite).
-    // Skipped for local fs.watch callbacks because `session/list` itself touches `conversation_summaries.db`,
-    // which would otherwise re-trigger the watcher in a tight 300ms feedback loop.
+    const listed = new Set<string>();
+    // A session list, unlike agent discovery, can start the owning backend.
+    // Never let a copy of a summary in another profile override its owner.
     if (includeServerList) {
-      const serverListDirs =
-        this.createAppDataDirValue !== this.primaryAppDataDir
-          ? [this.primaryAppDataDir, this.createAppDataDirValue]
-          : [this.primaryAppDataDir];
+      const serverListDirs = this.appDataDirs().filter(dir => dir === this.primaryAppDataDir ||
+        dir === this.createAppDataDirValue || this.hasLocalAppDataDir(dir));
       for (const listDir of serverListDirs) {
         try {
           const worker = await this.pool.ensureWorker(listDir);
           let cursor: string | undefined;
-          for (let page = 0; page < 10; page++) {
+          const cursors = new Set<string>();
+          while (true) {
             const res = await worker.rpc.request<{ sessions?: AgySessionListEntry[]; nextCursor?: string }>(
               "session/list",
               cursor ? { cursor } : {},
@@ -1302,41 +1276,34 @@ export class AgyAgentAdapter implements AapHandler {
             for (const entry of res?.sessions ?? []) {
               const id = entry.sessionId;
               if (!id) continue;
+              const summary = index.summaries.get(id);
+              if (summary && summary.appDataDir !== listDir) continue;
               seen.add(id);
               if (entry.archived === true) this.archivedIds.add(id);
               if (entry.archived === false) this.archivedIds.delete(id);
-              if (entry.isChild) {
+              if (entry.isChild || entry.parentConversationId) {
+                if (entry.parentConversationId) this.subagentParentMap.set(id, entry.parentConversationId);
                 this.childIds.add(id);
                 continue;
               }
               if (this.childIds.has(id) || this.archivedIds.has(id) || this.deletedIds.has(id)) continue;
-              const summary = index.summaries.get(id);
-              const serverTitle = typeof entry.title === "string" ? entry.title : undefined;
-              // The server lists the same empty 0-step placeholders the summary rows hold; drop them here too.
-              const effectiveSteps = summary ? summary.stepCount : (entry.stepCount ?? 1);
-              if (
-                effectiveSteps === 0 &&
-                !summary?.title?.trim() &&
-                !summary?.preview?.trim() &&
-                !serverTitle?.trim() &&
-                !hasSessionContentSync(this.geminiDir, [summary?.appDataDir ?? listDir, ...this.appDataDirs()], id) &&
-                !this.engine.hasSession(id)
-              ) {
-                continue;
-              }
-              const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title?.trim() || serverTitle, summary?.preview);
-              const updatedAt = entry.updatedAt ?? summary?.updatedAt;
-              const diskDir = findConversationFileAppDataDir(this.geminiDir, id, [listDir, ...this.appDataDirs()]);
+              const serverTitle = typeof entry.title === "string" ? entry.title.trim() : undefined;
+              if (entry.stepCount === 0 && !summary?.title && !entry.summary?.trim() && !serverTitle &&
+                  !hasSessionContentSync(this.geminiDir, [listDir], id) && !this.engine.hasSession(id)) continue;
+              const title = this.listTitleFor(id, (!this.acp && serverTitle) || summary?.title || serverTitle, entry.summary ?? undefined);
+              const updatedAt = entry.updatedAt || summary?.updatedAt;
               this.listedIds.add(id);
               const session = this.ensureManagedSession(id, {
-                appDataDir: summary?.appDataDir ?? diskDir ?? listDir,
+                appDataDir: listDir,
                 ...(entry.cwd ?? summary?.cwd ? { cwd: entry.cwd ?? summary?.cwd } : {}),
                 ...(title ? { title } : {}),
                 ...(updatedAt ? { updatedAt } : {}),
               });
               this.syncNativeMode(session, entry.nativeMode);
             }
-            if (!res?.nextCursor) break;
+            if (!res?.nextCursor) { listed.add(listDir); break; }
+            if (cursors.has(res.nextCursor)) break;
+            cursors.add(res.nextCursor);
             cursor = res.nextCursor;
           }
         } catch (err) {
@@ -1346,17 +1313,29 @@ export class AgyAgentAdapter implements AapHandler {
             this.authenticated = false;
             this.syncAgentDescriptor();
           }
-          // Listing must still work from the local index when the worker is unavailable or signed out.
+          // Keep the last known summaries on transient failures.
         }
       }
     }
 
     if (signal?.aborted) return;
+    // Older agents can be signed out or omit local conversations. Use only
+    // file metadata and annotations for offline discovery, never a turn source.
+    for (const [id, summary] of index.summaries) {
+      if (seen.has(id) || this.childIds.has(id) || this.deletedIds.has(id)) continue;
+      if (summary.archived) this.archivedIds.add(id);
+      if (this.archivedIds.has(id)) continue;
+      if (!summary.title && !hasSessionContentSync(this.geminiDir, [summary.appDataDir], id)) continue;
+      if (!this.acp && listed.has(summary.appDataDir)) continue;
+      seen.add(id);
+      this.listedIds.add(id);
+      this.ensureManagedSession(id, summary);
+    }
     for (const id of [...this.listedIds]) {
       const removedLocally = this.archivedIds.has(id) || this.deletedIds.has(id);
       if (!removedLocally && (!includeServerList || seen.has(id))) continue;
       const st = this.managedSessions.get(id);
-      if (st?.running) continue;
+      if (st?.running || (!removedLocally && st && !listed.has(st.appDataDir))) continue;
       this.removeManagedSession(id);
     }
   }
@@ -1390,6 +1369,12 @@ export class AgyAgentAdapter implements AapHandler {
 
   // ── Brain slots (documents, task logs, subagent timelines) ────────────────────────────────────
 
+  private childrenOf(parent: ID) {
+    const children = new Set<ID>();
+    for (const [id, owner] of this.subagentParentMap) if (owner === parent) children.add(id);
+    return children;
+  }
+
   protected async attachBrainSlots(
     st: ManagedSessionState,
     signal?: AbortSignal,
@@ -1397,7 +1382,7 @@ export class AgyAgentAdapter implements AapHandler {
     options?: { duringHydration?: boolean },
   ): Promise<void> {
     if (signal?.aborted || !this.engine.hasSession(st.sessionId)) return;
-    const childIds = readChildConversationIdsSync(this.geminiDir, this.appDataDirs(), st.sessionId);
+    const childIds = this.childrenOf(st.sessionId);
     const subagentMeta = new Map<string, DiscoveredSubagentRef>();
     const parentMetadata =
       preloadedMetadata !== undefined
@@ -1455,7 +1440,8 @@ export class AgyAgentAdapter implements AapHandler {
 
     // Match each subagent invocation chronologically to its actual parent user turn so subagents
     // appear in the turn that spawned them instead of all piling onto the last turn.
-    const allTurns = this.engine.getTurns(st.sessionId);
+    const allTurns = summaries.subagents.length && parentMetadata?.subagents.length
+      ? this.engine.getTurns(st.sessionId) : [];
     const existingSlotRefs = new Set<ID>();
     const userTurns: Turn[] = [];
     for (const turn of allTurns) {
@@ -1659,12 +1645,12 @@ export class AgyAgentAdapter implements AapHandler {
     const targets: string[] = [];
     for (const appDir of this.appDataDirs()) {
       const base = path.join(this.geminiDir, appDir);
-      targets.push(path.join(base, "annotations"), path.join(base, "conversations"), path.join(base, "conversation_summaries.db"));
+      targets.push(path.join(base, "annotations"), path.join(base, "conversations"));
     }
     return watchDirectoriesDebounced(
       targets,
       () => {
-        // Read-only disk refresh only: calling `session/list` here causes agy acp to touch the DB and re-trigger fs.watch forever.
+        // Watch callbacks must not trigger another agent list operation.
         void this.refreshSessionIndex(undefined, { includeServerList: false }).catch(() => undefined);
       },
       500,
@@ -1800,6 +1786,21 @@ export class AgyAgentAdapter implements AapHandler {
         this.handleSubagentUpdate(st, raw, kind);
         break;
       }
+      case "notice": {
+        const id = nativeMessageId(raw);
+        if (!id || !raw.title || typeof raw.title !== "string" || typeof raw.kind !== "string" || !raw.kind) break;
+        const acc = this.ensureTurnAccumulator(st, slotId);
+        const existing = this.getTurnItem(st.sessionId, acc.turnId, id, slotId);
+        if (existing && existing.type !== "notice") break;
+        if (!existing) acc.itemCount++;
+        acc.hasNonUser = true;
+        this.engine.upsertItem(st.sessionId, acc.turnId, {
+          type: "notice", id, stable_id: id, kind: raw.kind, title: raw.title,
+          seq: existing?.seq ?? this.engine.allocateItemSeq(st.sessionId, acc.turnId, slotId),
+          ...(typeof raw.detail === "string" && raw.detail ? { detail: raw.detail } : {}),
+        }, { slotId, silent: st.replaying });
+        break;
+      }
       case "compaction":
       case "context_compaction":
       case "checkpoint": {
@@ -1890,10 +1891,21 @@ export class AgyAgentAdapter implements AapHandler {
     if (!slotId) {
       if (this.swallowLiveEcho(st, nativeId, client)) return;
       const current = st.activeTurn;
-      if (current) this.splitTurnIfNeeded(st, current, nativeId);
+      // agy acp replays one unlabelled text block per prompt. An attachment
+      // and chunks carrying the same explicit message ID still belong together.
+      const prior = current?.activeUserItemId && this.getTurnItem(st.sessionId, current.turnId, current.activeUserItemId);
+      const prompt = this.acp && st.replaying && !nativeId && part.type === "text" &&
+        prior && prior.type === "user" && prior.parts.some(p => p.type === "text");
+      if (current) this.splitTurnIfNeeded(st, current, nativeId, Boolean(prompt));
     }
     const acc = this.ensureTurnAccumulator(st, slotId);
     this.upsertUserChunk(st, acc, slotId, nativeId, part, client);
+  }
+
+  private indexNativeBoundary(st: ManagedSessionState, turnId: ID, nativeId: ID): void {
+    if (this.acp || st.lastNativeTurn === turnId) return;
+    if (st.lastNativeTurn) (st.nativeBoundaries ??= new Map()).set(nativeId, st.lastNativeTurn);
+    st.lastNativeTurn = turnId;
   }
 
   /** Live sends already laid down the user bubble; drop the echoed `user_message_chunk`. */
@@ -1916,6 +1928,7 @@ export class AgyAgentAdapter implements AapHandler {
       if (!item.stable_id) {
         this.pendingDeltas.delete(this.deltaKey(st.sessionId, acc.turnId, echoId));
         this.engine.upsertItem(st.sessionId, acc.turnId, { ...item, stable_id: nativeId });
+        this.indexNativeBoundary(st, acc.turnId, nativeId);
       }
     }
     return true;
@@ -1926,6 +1939,7 @@ export class AgyAgentAdapter implements AapHandler {
     st: ManagedSessionState,
     acc: ManagedTurnAccumulator,
     nativeId: string | undefined,
+    separatePrompt = false,
   ): void {
     if (st.activeTurn !== acc) return;
     const distinct = Boolean(nativeId && acc.activeUserItemId && nativeId !== acc.activeUserItemId);
@@ -1933,7 +1947,7 @@ export class AgyAgentAdapter implements AapHandler {
     // `user_message_chunk` with no messageId followed directly by the next user turn's chunk.
     // Split immediately after a replayed `/compact` user item so the next prompt is not fused into it.
     const isReplayAfterCompact = st.replaying && acc.itemCount === 1 && acc.firstUserIsCompact;
-    if (!acc.hasNonUser && !distinct && !isReplayAfterCompact) return;
+    if (!acc.hasNonUser && !distinct && !separatePrompt && !isReplayAfterCompact) return;
     this.flushPendingDeltas(st.sessionId);
     const turn = this.engine.getTurn(st.sessionId, acc.turnId);
     if (!turn) return;
@@ -1956,6 +1970,7 @@ export class AgyAgentAdapter implements AapHandler {
     part: ContentPart,
     client?: string,
   ): void {
+    if (!slotId && nativeId) this.indexNativeBoundary(st, acc.turnId, nativeId);
     const targetId = nativeId ?? acc.activeUserItemId ?? `usr_${acc.turnId}`;
     const existing = this.getTurnItem(st.sessionId, acc.turnId, targetId, slotId);
     if (existing && existing.type === "user") {
@@ -2119,6 +2134,9 @@ export class AgyAgentAdapter implements AapHandler {
       acc.activeToolByToolCallId.set(patch.toolCallId, itemId);
       acc.itemCount += 1;
       acc.hasNonUser = true;
+    }
+    if (!this.acp && !slotId && (patch.kind === "edit" || patch.kind === "write")) {
+      (st.nativeTools ??= new Map()).set(patch.toolCallId, acc.turnId);
     }
     const item = mergeAgyToolCallIntoItem(existingTool, patch, seq);
     const isTodoTool = !slotId && (isAgyUpdateStepsTool(patch.name) || isAgyUpdateStepsTool(item.title));
@@ -2287,7 +2305,9 @@ export class AgyAgentAdapter implements AapHandler {
     }
 
     if (!st.activeTurn) {
-      const seq = this.engine.allocateTurnSeq(st.sessionId);
+      const next = this.engine.allocateTurnSeq(st.sessionId);
+      // Leave room for older pages. Their cursors are one-based user step indices.
+      const seq = next === 1 && st.historyWindow ? st.historyWindow.start + 1 : next;
       const turnId = `turn_${seq}`;
       const startedAt = st.replaying
         ? (st.hydratingUpdatedAt ?? new Date().toISOString())
@@ -2409,6 +2429,10 @@ export class AgyAgentAdapter implements AapHandler {
   protected async performHydration(st: ManagedSessionState): Promise<void> {
     const sessionId = st.sessionId;
     const preservedUpdatedAt = this.engine.getSession(sessionId).updated_at;
+    st.historyWindow = undefined;
+    st.nativeTools?.clear();
+    st.nativeBoundaries?.clear();
+    st.lastNativeTurn = undefined;
     st.replaying = true;
     st.hydratingUpdatedAt = preservedUpdatedAt;
     this.engine.setLoadState(sessionId, { state: "loading" });
@@ -2464,6 +2488,7 @@ export class AgyAgentAdapter implements AapHandler {
         throw mapped;
       }
       // Antigravity is holding the conversation (Desktop/IDE) or offline: render the on-disk transcript.
+      st.historyWindow = undefined;
       st.transcriptFallback = true;
       st.hydrated = true;
       st.resumed = false;
@@ -2523,7 +2548,7 @@ export class AgyAgentAdapter implements AapHandler {
     if (diskDir && diskDir !== st.appDataDir) {
       st.appDataDir = diskDir;
     } else if (
-      !diskDir &&
+      this.acp && !diskDir &&
       hasAnyConversationFilesOnDiskSync(this.geminiDir, this.appDataDirs()) &&
       hasTranscriptFileSync(this.geminiDir, st.appDataDir, st.sessionId, this.appDataDirs())
     ) {
@@ -3149,24 +3174,14 @@ export class AgyAgentAdapter implements AapHandler {
     const st = await this.stateFromIndex(params.session_id);
     if (st.running) throw new AapError("busy", "Session has a running turn; interrupt it first");
 
-    const index = this.readIndex();
-    const childIds = [...(index.childrenByParent.get(st.sessionId) ?? [])];
+    const childIds = this.childrenOf(st.sessionId);
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     if (worker.rpc instanceof NativeRuntime) await worker.rpc.remove(st.sessionId, ctx.signal);
     for (const id of [st.sessionId, ...childIds]) {
       await this.pool.closeSessionOnAllWorkers(id).catch(() => undefined);
     }
 
-    if (!(worker.rpc instanceof NativeRuntime)) try {
-      await this.cli.cleanConversation(st.sessionId, ctx.signal);
-    } catch (err) {
-      if (err instanceof AapError && err.code === "not_found") {
-        // Some Antigravity builds only expose on-disk files to third parties; delete them directly.
-        await deleteIdleConversationFiles(this.geminiDir, st.appDataDir, st.sessionId, childIds);
-      } else {
-        throw err;
-      }
-    }
+    if (!(worker.rpc instanceof NativeRuntime)) await this.cli.cleanConversation(st.sessionId, ctx.signal);
 
     this.deletedIds.add(st.sessionId);
     for (const childId of childIds) {
@@ -3643,10 +3658,12 @@ export class AgyAgentAdapter implements AapHandler {
       }
     }
     this.flushPendingDeltas(st.sessionId);
-    return this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
+    const snapshot = this.engine.getSnapshot(st.sessionId, params.max_turns ?? 50, {
       ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
       ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
     });
+    if (st.historyWindow) snapshot.has_more = true;
+    return snapshot;
   }
 
   async getTimeline(
@@ -3655,29 +3672,45 @@ export class AgyAgentAdapter implements AapHandler {
   ): Promise<TimelineSlice> {
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
     this.flushPendingDeltas(st.sessionId, params.slot_id);
-    return this.engine.getTimeline({
+    const page = this.engine.getTimeline({
       session_id: st.sessionId,
       ...(params.slot_id !== undefined ? { slot_id: params.slot_id } : {}),
       ...(params.epoch !== undefined ? { epoch: params.epoch } : {}),
       ...(params.before_turn_seq !== undefined ? { before_turn_seq: params.before_turn_seq } : {}),
       max_turns: params.max_turns,
     });
+    const window = st.historyWindow;
+    if (!window || params.slot_id !== undefined || page.has_more) return page;
+    if (page.turns.length) return { ...page, has_more: true };
+    const before = Math.min(window.start, (params.before_turn_seq ?? window.start + 1) - 1);
+    const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
+    if (!(worker.rpc instanceof NativeRuntime)) return page;
+    const earlier = await worker.rpc.earlier(st.sessionId, window, before, params.max_turns, ctx.signal);
+    if (st.historyWindow !== window) throw new AapError("epoch_mismatch", "Reloaded Antigravity history");
+    return { epoch: page.epoch, ...earlier };
   }
 
   async *watchSession(
     params: { session_id: ID; max_turns?: number; include_commands?: boolean; slot_kinds?: SlotKind[] },
     ctx: CallOptions,
   ): AsyncIterable<WatchEvent> {
+    ctx.signal?.throwIfAborted();
     const st = await this.ensureHydrated(params.session_id, ctx.signal);
+    ctx.signal?.throwIfAborted();
     this.flushPendingDeltas(st.sessionId);
     const worker = await this.pool.ensureWorker(st.appDataDir, st.agentPersona);
     const stop = worker.rpc instanceof NativeRuntime ? worker.rpc.observe(st.sessionId) : undefined;
     this.startSlotWatcher(st);
     try {
-      yield* this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
+      for await (const event of this.engine.watchSession(st.sessionId, params.max_turns ?? 50, ctx.signal, {
         ...(params.include_commands !== undefined ? { includeCommands: params.include_commands } : {}),
         ...(params.slot_kinds !== undefined ? { slotKinds: params.slot_kinds } : {}),
-      });
+      })) {
+        if (event.type === "snapshot") {
+          if (st.historyWindow) event.snapshot.has_more = true;
+          yield { ...event, snapshot: boundWatchSnapshot(event.snapshot) };
+        } else yield event;
+      }
     } finally {
       stop?.();
       this.stopSlotWatcher(st);
@@ -4608,10 +4641,16 @@ export class AgyAgentAdapter implements AapHandler {
       for (const row of params.sessions as AgySessionListEntry[]) {
         const id = row.sessionId;
         if (!id || this.deletedIds.has(id)) continue;
-        if (row.isChild) { this.childIds.add(id); remove(id); continue; }
+        if (row.isChild || row.parentConversationId) {
+          this.childIds.add(id);
+          if (row.parentConversationId) this.subagentParentMap.set(id, row.parentConversationId);
+          remove(id);
+          continue;
+        }
         if (this.childIds.has(id)) continue;
         if (row.archived) { this.archivedIds.add(id); remove(id); continue; }
-        this.archivedIds.delete(id);
+        if (row.archived === false) this.archivedIds.delete(id);
+        if (this.archivedIds.has(id)) continue;
         const rawTitle = typeof row.title === "string" ? row.title.trim() : "";
         // Drop empty 0-step placeholders streamed by JetboxSubscribeToSummaries so they never surface as "Untitled session".
         if (
@@ -4640,6 +4679,15 @@ export class AgyAgentAdapter implements AapHandler {
     if (method.startsWith("native/") && isRecord(params) && typeof params.sessionId === "string") {
       const st = this.managedSessions.get(params.sessionId);
       if (!st) return;
+      if (method === "native/window" && st.replaying && typeof params.start === "number" && typeof params.track === "string") {
+        st.historyWindow = { start: params.start, track: params.track };
+        return;
+      }
+      if (method === "native/checklist") {
+        const entries = parseAgyUpdateStepsInput(params.args);
+        if (entries) this.upsertTodosChecklist(st, entries, { silent: st.replaying });
+        return;
+      }
       if (method === "native/queue" && Array.isArray(params.queued)) {
         const local = this.engine.getQueued(st.sessionId).filter(q => !q.id.startsWith("native:"));
         this.engine.setQueued(st.sessionId, [...params.queued, ...local]);
@@ -4647,22 +4695,18 @@ export class AgyAgentAdapter implements AapHandler {
       }
       if (method === "native/checkpoint") {
         this.flushPendingDeltas(st.sessionId);
-        const turns = this.engine.getTurns(st.sessionId);
-        const i = turns.findIndex(t => t.items.find(it => it.type === "user")?.stable_id === params.next);
-        const turn = turns[i - 1];
+        const id = typeof params.next === "string" && st.nativeBoundaries?.get(params.next);
+        const turn = id && this.engine.getTurn(st.sessionId, id);
         if (turn) this.engine.upsertTurn(st.sessionId, { ...turn, checkpoint: { files_restorable: true } }, { preserveUpdatedAt: true });
         return;
       }
       if (method === "native/tool_diff" && typeof params.toolCallId === "string" && isRecord(params.tool)) {
-        const turns = this.engine.getTurns(st.sessionId);
-        for (const turn of turns) {
-          const existing = turn.items.find(
-            (it) => it.type === "tool" && (it.id === params.toolCallId || it.stable_id === params.toolCallId),
-          );
-          if (!existing || existing.type !== "tool") continue;
+        const turnId = st.nativeTools?.get(params.toolCallId);
+        if (!turnId) return;
+        const existing = this.engine.getItem(st.sessionId, turnId, params.toolCallId);
+        if (existing?.type === "tool") {
           const merged = mergeAgyToolCallIntoItem(existing, params.tool as unknown as AgyToolCall, existing.seq);
-          this.engine.upsertItem(st.sessionId, turn.id, { ...merged, id: existing.id });
-          return;
+          this.engine.upsertItem(st.sessionId, turnId, { ...merged, id: existing.id });
         }
         return;
       }
